@@ -1031,8 +1031,10 @@
         function syncCanvasSize() {
             var img = document.getElementById('stream');
             var canvas = document.getElementById('detectionCanvas');
-            canvas.width = img.clientWidth;
-            canvas.height = img.clientHeight;
+            if (canvas.width !== img.clientWidth || canvas.height !== img.clientHeight) {
+                canvas.width = img.clientWidth;
+                canvas.height = img.clientHeight;
+            }
         }
 
         // === 舵机控制 ===
@@ -1187,14 +1189,17 @@
         // === 推流 FPS 监测（由服务端统计，通过 detections API 获取）===
         var fpsDisplay = 0;
 
-        // === AI 检测框绘制 ===
+        // === AI 检测框绘制（串行 60ms/~16Hz 轮询，匹配 160x160 推理速度且避免请求堆积）===
         var detectionPollTimer = null;
+        var detectionPollingActive = false;
         function startDetectionPolling() {
-            if (detectionPollTimer) return;
-            detectionPollTimer = setInterval(pollDetections, 200);
+            if (detectionPollingActive) return;
+            detectionPollingActive = true;
+            pollDetections();
         }
         function stopDetectionPolling() {
-            if (detectionPollTimer) { clearInterval(detectionPollTimer); detectionPollTimer = null; }
+            detectionPollingActive = false;
+            if (detectionPollTimer) { clearTimeout(detectionPollTimer); detectionPollTimer = null; }
             // 清除画布
             var canvas = document.getElementById('detectionCanvas');
             var ctx = canvas.getContext('2d');
@@ -1202,10 +1207,18 @@
         }
 
         function pollDetections() {
+            if (!detectionPollingActive) return;
+            var t0 = performance.now();
             fetch('/api/detections').then(function (r) { return r.json(); }).then(function (data) {
+                if (!detectionPollingActive) return;
                 fpsDisplay = Math.round(data.fps || 0);
                 drawDetections(data.d || []);
-            }).catch(function () { });
+            }).catch(function () { }).then(function () {
+                if (!detectionPollingActive) return;
+                var elapsed = performance.now() - t0;
+                var delay = Math.max(10, 60 - elapsed);
+                detectionPollTimer = setTimeout(pollDetections, delay);
+            });
         }
 
         function drawDetections(dets) {
