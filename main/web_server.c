@@ -121,7 +121,15 @@ static esp_err_t ota_update_handler(httpd_req_t *req) {
   esp_camera_deinit();
 
   esp_ota_handle_t update_handle = 0;
-  char buf[1024];
+  const size_t ota_buf_size = 4096;
+  char *buf = heap_caps_malloc(ota_buf_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!buf) {
+    ESP_LOGE(TAG, "Failed to allocate OTA buffer, restarting...");
+    httpd_resp_send_500(req);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+    return ESP_FAIL;
+  }
   int received;
   int remaining = req->content_len;
   ESP_LOGI(TAG, "Writing to partition subtype %d at offset 0x%x (size=%d)",
@@ -132,6 +140,7 @@ static esp_err_t ota_update_handler(httpd_req_t *req) {
   if (esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &update_handle) !=
       ESP_OK) {
     ESP_LOGE(TAG, "esp_ota_begin failed, restarting...");
+    heap_caps_free(buf);
     httpd_resp_send_500(req);
     vTaskDelay(pdMS_TO_TICKS(500));
     esp_restart();
@@ -140,13 +149,14 @@ static esp_err_t ota_update_handler(httpd_req_t *req) {
 
   // 4. 循环接收数据并写入 Flash
   while (remaining > 0) {
-    received = httpd_req_recv(req, buf, MIN(remaining, (int)sizeof(buf)));
+    received = httpd_req_recv(req, buf, MIN(remaining, (int)ota_buf_size));
     if (received <= 0) {
       if (received == HTTPD_SOCK_ERR_TIMEOUT) {
         continue; // 只是超时，重试
       }
       ESP_LOGE(TAG, "File receive failed, aborting OTA and restarting...");
       esp_ota_abort(update_handle);
+      heap_caps_free(buf);
       vTaskDelay(pdMS_TO_TICKS(500));
       esp_restart();
       return ESP_FAIL;
@@ -155,6 +165,7 @@ static esp_err_t ota_update_handler(httpd_req_t *req) {
     if (esp_ota_write(update_handle, buf, received) != ESP_OK) {
       ESP_LOGE(TAG, "Flash write failed, aborting OTA and restarting...");
       esp_ota_abort(update_handle);
+      heap_caps_free(buf);
       httpd_resp_send_500(req);
       vTaskDelay(pdMS_TO_TICKS(500));
       esp_restart();
@@ -162,6 +173,7 @@ static esp_err_t ota_update_handler(httpd_req_t *req) {
     }
     remaining -= received;
   }
+  heap_caps_free(buf);
 
   // 5. 结束写入并校验
   if (esp_ota_end(update_handle) != ESP_OK) {

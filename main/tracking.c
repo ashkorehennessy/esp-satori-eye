@@ -18,11 +18,15 @@ static SemaphoreHandle_t s_track_mux = NULL;
 static float s_kp = 0.06f;
 static float s_ki = 0.02f;
 static float s_kd = 0.0f;
-static float s_max_increment = 30.0f;
+static float s_max_increment = 15.0f;
 
 // 设定点：画面中心
 #define SETPOINT_X  ((float)AI_W / 2.0f)   // 120.0
 #define SETPOINT_Y  ((float)AI_H / 2.0f)   // 120.0
+
+// 舵机极性反转（1 = 反转，0 = 正向）
+#define INVERT_X    1
+#define INVERT_Y    1
 
 // 舵机行程限位（硬件实测值）
 #define SERVO_X_MIN   65
@@ -177,8 +181,10 @@ static void pid_to_servo(float cx, float cy) {
     pid_y.Kp = s_kp * kp_ratio_y;
     pid_y.Ki = s_ki * ki_ratio_y;
 
-    float angle_x = PID_Incremental_Calc(&pid_x, cx, SETPOINT_X);
-    float angle_y = PID_Incremental_Calc(&pid_y, cy, SETPOINT_Y);
+    float input_x = INVERT_X ? ((float)AI_W - cx) : cx;
+    float input_y = INVERT_Y ? ((float)AI_H - cy) : cy;
+    float angle_x = PID_Incremental_Calc(&pid_x, input_x, SETPOINT_X);
+    float angle_y = PID_Incremental_Calc(&pid_y, input_y, SETPOINT_Y);
 
     // 单次增量限幅
     angle_x = clampf(angle_x, prev_angle_x - s_max_increment, prev_angle_x + s_max_increment);
