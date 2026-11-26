@@ -11,6 +11,7 @@ typedef struct {
     volatile bool is_bench_running;
     volatile bool ai_enabled;      // AI 推理开关（Web UI 可控）
     volatile bool tracking_enabled; // 自动追踪开关（Web UI 可控）
+    volatile bool ota_in_progress; // OTA 升级停机标志
 } sys_flags_t;
 
 #define AI_JPG_BUF_SIZE (64 * 1024)

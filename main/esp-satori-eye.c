@@ -43,29 +43,32 @@ void app_main(void)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     ESP_LOGI(TAG, "System Ready! Connect to WiFi 'Satori-Eye' and visit http://192.168.4.1");
-    while (1) {
+    while (!CTX()->flags.ota_in_progress) {
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) { vTaskDelay(1); continue; }
 
-        // AI 分支：将最新一帧 JPEG 写入共享槽并通知 Core 1（零阻塞、零陈旧队列积压）
-        if (CTX()->flags.ai_enabled && fb->len > 0 && fb->len <= AI_JPG_BUF_SIZE) {
+        // 共享 JPEG 槽：始终更新最新帧供 AI 推理与 /api/snapshot 使用（零阻塞、零竞态）
+        if (!CTX()->flags.ota_in_progress && fb->len > 0 && fb->len <= AI_JPG_BUF_SIZE) {
             if (xSemaphoreTake(CTX()->ai.jpg_mutex, 0) == pdTRUE) {
                 memcpy(CTX()->ai.jpg_buf, fb->buf, fb->len);
                 CTX()->ai.jpg_len = fb->len;
                 xSemaphoreGive(CTX()->ai.jpg_mutex);
-                xSemaphoreGive(CTX()->ai.sem_frame);
+                if (CTX()->flags.ai_enabled) {
+                    xSemaphoreGive(CTX()->ai.sem_frame);
+                }
             }
         }
 
-        // Web 分支
+        // Web 分支：用 CTX()->mutex 保护连接标志与入队，杜绝断开瞬间残留 fb 泄漏
         bool frame_taken_by_web = false;
 
-        if (CTX()->flags.is_web_connected) {
-            // 尝试把指针塞给 Web
-            // 1. 如果 Web 正在忙（队列满），xQueueSend 失败 -> 我们自己回收 fb
-            // 2. 如果 Web 空闲，xQueueSend 成功 -> 责任移交给 Web，它发完负责回收
-            if (xQueueSend(CTX()->q_camera_frame, &fb, 0) == pdTRUE) {
-                frame_taken_by_web = true;
+        if (!CTX()->flags.ota_in_progress && CTX()->flags.is_web_connected) {
+            if (xSemaphoreTake(CTX()->mutex, 0) == pdTRUE) {
+                if (!CTX()->flags.ota_in_progress && CTX()->flags.is_web_connected &&
+                    xQueueSend(CTX()->q_camera_frame, &fb, 0) == pdTRUE) {
+                    frame_taken_by_web = true;
+                }
+                xSemaphoreGive(CTX()->mutex);
             }
         }
 
@@ -80,5 +83,8 @@ void app_main(void)
         // 喂狗
         vTaskDelay(pdMS_TO_TICKS(1));
     }
+
+    ESP_LOGI(TAG, "Main capture loop stopped for OTA");
+    CTX()->task_main = NULL;
 }
 

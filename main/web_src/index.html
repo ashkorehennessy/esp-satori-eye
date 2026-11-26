@@ -981,8 +981,9 @@
             document.getElementById('servoPanel').classList.toggle('active', panel === 'servo');
             document.getElementById('paramsPanel').classList.toggle('active', panel === 'params');
 
-            // 切到参数面板时加载当前值
+            // 切到参数/舵机面板时同步当前值
             if (panel === 'params') { loadParams(); }
+            if (panel === 'servo') { syncStatus(); }
 
             // 手机端：选完自动关闭抽屉
             if (window.innerWidth <= 768) { toggleSidebar(); }
@@ -1007,7 +1008,7 @@
                 logPos = data.pos;
             }).catch(function () { });
         }
-        setInterval(pollLogs, 1000);
+        var logPollTimer = setInterval(pollLogs, 1000);
         // 用户手动滚动时停止自动滚动，滚到底部恢复
         document.getElementById('logBody').addEventListener('scroll', function () {
             var el = this;
@@ -1101,10 +1102,11 @@
         }
 
         function joystickSetThumbFromNorm(nx, ny) {
-            var pad = document.getElementById('joystickPad');
+            nx = Math.max(0, Math.min(1, nx));
+            ny = Math.max(0, Math.min(1, ny));
             var thumb = document.getElementById('joystickThumb');
-            thumb.style.left = (nx * pad.offsetWidth) + 'px';
-            thumb.style.top = (ny * pad.offsetHeight) + 'px';
+            thumb.style.left = (nx * 100) + '%';
+            thumb.style.top = (ny * 100) + '%';
         }
 
         // 睁眼滑条
@@ -1153,8 +1155,34 @@
             });
         }
 
-        // 页面加载时初始化摇杆
+        // 页面加载时同步后端真实状态（AI / 追踪 / 闭眼 / 舵机位置）
+        function syncStatus() {
+            fetch('/api/status').then(function (r) { return r.json(); }).then(function (data) {
+                document.getElementById('aiToggle').checked = !!data.ai;
+                document.getElementById('closeEyesToggle').checked = !!data.closed;
+                document.getElementById('closeEyesToggle2').checked = !!data.closed;
+                var trackEl = document.getElementById('trackingToggle');
+                trackEl.checked = !!data.tracking;
+                trackEl.disabled = !!data.closed;
+
+                if (typeof data.x === 'number' && typeof data.y === 'number') {
+                    joystickX = Math.max(JOY_X_MIN, Math.min(JOY_X_MAX, data.x));
+                    joystickY = Math.max(JOY_Y_MIN, Math.min(JOY_Y_MAX, data.y));
+                    joystickSetThumbFromAngle(joystickX, joystickY);
+                    document.getElementById('joystickXVal').innerText = joystickX + '°';
+                    document.getElementById('joystickYVal').innerText = joystickY + '°';
+                }
+                if (typeof data.eyelid === 'number') {
+                    joystickEyelid = Math.max(0, Math.min(100, data.eyelid));
+                    document.getElementById('servoEyelid').value = joystickEyelid;
+                    document.getElementById('servoEyelidVal').innerText = joystickEyelid + '%';
+                }
+            }).catch(function () { });
+        }
+
+        // 页面加载时初始化摇杆并同步设备状态
         initJoystick();
+        syncStatus();
 
         // === 推流 FPS 监测（由服务端统计，通过 detections API 获取）===
         var fpsDisplay = 0;
@@ -1278,10 +1306,10 @@
             if (!file) return;
             if (!confirm("确认刷入: " + file.name + " ?")) return;
 
-            // 强制把图片源置空，浏览器会立即断开端口 81 的 /stream TCP 连接
-            // 这样服务端的 stream_handler 就会退出循环，释放线程
-            document.getElementById('stream').src = "";
+            // 停止推流（含取消重连定时器）及后台轮询，释放连接和线程
+            stopStream();
             stopDetectionPolling();
+            if (logPollTimer) { clearInterval(logPollTimer); logPollTimer = null; }
 
             // 显示遮罩
             document.getElementById('ota-status').style.display = 'flex';
@@ -1344,6 +1372,8 @@
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ enabled: enabled })
+            }).then(function (r) { return r.json(); }).then(function (data) {
+                checkbox.checked = !!data.enabled;
             }).catch(function () { });
         }
         function toggleCloseEyes(checkbox) {
@@ -1368,7 +1398,10 @@
         function snapshot() {
             // 毫秒级时间戳，连拍也不会重名
             var ts = Date.now();
-            fetch('/api/snapshot').then(function (r) { return r.blob(); }).then(function (blob) {
+            fetch('/api/snapshot').then(function (r) {
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                return r.blob();
+            }).then(function (blob) {
                 var url = URL.createObjectURL(blob);
                 var a = document.createElement('a');
                 a.href = url;

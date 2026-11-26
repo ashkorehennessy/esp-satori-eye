@@ -47,6 +47,9 @@ extern "C" void ai_inference_task(void *arg) {
     uint8_t *work_rgb_buf = static_cast<uint8_t *>(heap_caps_aligned_alloc(16, AI_RGB565_SIZE, MALLOC_CAP_SPIRAM));
     if (!work_jpg_buf || !work_rgb_buf) {
         ESP_LOGE(TAG, "CRITICAL: Failed to allocate AI worker buffers!");
+        if (work_jpg_buf) heap_caps_free(work_jpg_buf);
+        if (work_rgb_buf) heap_caps_free(work_rgb_buf);
+        CTX()->task_ai = NULL;
         vTaskDelete(NULL);
         return;
     }
@@ -58,10 +61,13 @@ extern "C" void ai_inference_task(void *arg) {
 
     uint32_t frame_cnt = 0;
 
-    while (true) {
+    while (!CTX()->flags.ota_in_progress) {
         // 等待最新一帧通知（若推理期间已有新帧，立即返回，零额外等待）
         if (xSemaphoreTake(CTX()->ai.sem_frame, portMAX_DELAY) != pdTRUE) {
             continue;
+        }
+        if (CTX()->flags.ota_in_progress) {
+            break;
         }
         if (!CTX()->flags.ai_enabled) {
             continue;
@@ -178,4 +184,13 @@ extern "C" void ai_inference_task(void *arg) {
         }
         vTaskDelay(1);
     }
+
+    if (jpeg_dec) {
+        jpeg_dec_close(jpeg_dec);
+    }
+    heap_caps_free(work_jpg_buf);
+    heap_caps_free(work_rgb_buf);
+    ESP_LOGI(TAG, "Core 1 AI Task stopped for OTA");
+    CTX()->task_ai = NULL;
+    vTaskDelete(NULL);
 }

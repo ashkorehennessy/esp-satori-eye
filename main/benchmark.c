@@ -19,7 +19,7 @@ void benchmark_task(void *arg) {
 
     ESP_LOGW(TASK_TAG, "Started on Core %d", xPortGetCoreID());
 
-    while (CTX()->flags.is_bench_running) {
+    while (CTX()->flags.is_bench_running && !CTX()->flags.ota_in_progress) {
         // === 模拟负载 ===
         volatile uint32_t dummy = 0;
         for(int i=0; i<1000; i++) {
@@ -39,6 +39,11 @@ void benchmark_task(void *arg) {
             // 喂狗
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+    }
+    if (core_id == 0) {
+        CTX()->task_bench_c0 = NULL;
+    } else {
+        CTX()->task_bench_c1 = NULL;
     }
     vTaskDelete(NULL);
 }

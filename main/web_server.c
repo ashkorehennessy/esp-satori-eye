@@ -1,6 +1,7 @@
 #include "web_server.h"
 #include "context.h"
 #include "esp_camera.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -29,6 +30,20 @@ static const char *STREAM_PART =
 // 推流帧率统计（stream_handler 写，detections_handler 读）
 static volatile float s_stream_fps = 0;
 
+// 闭眼状态（多个 API handler 共享）
+static int16_t saved_s1, saved_s2, saved_s3;
+static bool saved_tracking;
+static bool eyes_closed = false;
+
+static void drain_camera_queue(void) {
+  camera_fb_t *stale_fb = NULL;
+  while (xQueueReceive(CTX()->q_camera_frame, &stale_fb, 0) == pdTRUE) {
+    if (stale_fb) {
+      esp_camera_fb_return(stale_fb);
+    }
+  }
+}
+
 // === 日志环形缓冲区 ===
 #define LOG_BUF_SIZE 4096
 static char s_log_buf[LOG_BUF_SIZE];
@@ -53,87 +68,121 @@ static int log_vprintf_hook(const char *fmt, va_list args) {
 }
 
 static esp_err_t ota_update_handler(httpd_req_t *req) {
-  if (CTX()->task_bench_c0 != NULL) {
-    vTaskDelete(CTX()->task_bench_c0);
-    CTX()->task_bench_c0 = NULL;
+  if (CTX()->flags.ota_in_progress) {
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_sendstr(req, "OTA already in progress");
+    return ESP_FAIL;
   }
-  if (CTX()->task_bench_c1 != NULL) {
-    vTaskDelete(CTX()->task_bench_c1);
-    CTX()->task_bench_c1 = NULL;
+  if (req->content_len <= 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty firmware");
+    return ESP_FAIL;
   }
-  if (CTX()->task_ai != NULL) {
-    vTaskDelete(CTX()->task_ai);
-    CTX()->task_ai = NULL;
-  }
-  if (CTX()->task_main != NULL) {
-    vTaskDelete(CTX()->task_main);
-    CTX()->task_main = NULL;
-  }
-  esp_camera_deinit();
-  esp_ota_handle_t update_handle = 0;
-  const esp_partition_t *update_partition = NULL;
-  char buf[1024];
-  int received;
-  int remaining = req->content_len;
-  ESP_LOGI(TAG, "Starting OTA update...");
 
-  // 1. 获取下一个可用的 OTA 分区
-  update_partition = esp_ota_get_next_update_partition(NULL);
+  // 1. 先检查目标 OTA 分区，避免无效请求直接停机
+  const esp_partition_t *update_partition =
+      esp_ota_get_next_update_partition(NULL);
   if (update_partition == NULL) {
     ESP_LOGE(TAG, "Passive OTA partition not found");
     httpd_resp_send_500(req);
     return ESP_FAIL;
   }
-  ESP_LOGI(TAG, "Writing to partition subtype %d at offset 0x%x",
-           update_partition->subtype, (unsigned int)update_partition->address);
 
-  // 2. 开始 OTA (准备写入)
-  // OTA_SIZE_UNKNOWN: 我们边接收边写，不预先校验大小
+  // 2. 协作式停机：通知采集/AI/推流/跑分任务自行退出，避免强杀导致锁或堆死锁
+  ESP_LOGI(TAG, "Starting OTA update, stopping background tasks gracefully...");
+  CTX()->flags.ota_in_progress = true;
+  CTX()->flags.ai_enabled = false;
+  CTX()->flags.is_bench_running = false;
+  tracking_set_enabled(false);
+  if (CTX()->ai.sem_frame) {
+    xSemaphoreGive(CTX()->ai.sem_frame);
+  }
+
+  const int64_t wait_start = esp_timer_get_time();
+  const int64_t wait_timeout_us = 3000000; // 最长等待 3 秒
+  while (CTX()->task_main != NULL || CTX()->task_ai != NULL ||
+         CTX()->task_bench_c0 != NULL || CTX()->task_bench_c1 != NULL ||
+         CTX()->flags.is_web_connected) {
+    if (CTX()->ai.sem_frame) {
+      xSemaphoreGive(CTX()->ai.sem_frame);
+    }
+    if (esp_timer_get_time() - wait_start > wait_timeout_us) {
+      ESP_LOGW(TAG, "OTA graceful stop timeout (main=%p ai=%p web=%d)",
+               CTX()->task_main, CTX()->task_ai,
+               (int)CTX()->flags.is_web_connected);
+      break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+
+  // 排空队列残留帧后反初始化摄像头
+  xSemaphoreTake(CTX()->mutex, portMAX_DELAY);
+  drain_camera_queue();
+  xSemaphoreGive(CTX()->mutex);
+  esp_camera_deinit();
+
+  esp_ota_handle_t update_handle = 0;
+  char buf[1024];
+  int received;
+  int remaining = req->content_len;
+  ESP_LOGI(TAG, "Writing to partition subtype %d at offset 0x%x (size=%d)",
+           update_partition->subtype, (unsigned int)update_partition->address,
+           remaining);
+
+  // 3. 开始 OTA (准备写入)
   if (esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &update_handle) !=
       ESP_OK) {
-    ESP_LOGE(TAG, "esp_ota_begin failed");
+    ESP_LOGE(TAG, "esp_ota_begin failed, restarting...");
     httpd_resp_send_500(req);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
     return ESP_FAIL;
   }
 
-  // 3. 循环接收数据并写入 Flash
+  // 4. 循环接收数据并写入 Flash
   while (remaining > 0) {
-    // 读取 HTTP 数据
-    received = httpd_req_recv(req, buf, MIN(remaining, sizeof(buf)));
+    received = httpd_req_recv(req, buf, MIN(remaining, (int)sizeof(buf)));
     if (received <= 0) {
       if (received == HTTPD_SOCK_ERR_TIMEOUT) {
         continue; // 只是超时，重试
       }
-      ESP_LOGE(TAG, "File receive failed");
-      esp_ota_end(update_handle);
+      ESP_LOGE(TAG, "File receive failed, aborting OTA and restarting...");
+      esp_ota_abort(update_handle);
+      vTaskDelay(pdMS_TO_TICKS(500));
+      esp_restart();
       return ESP_FAIL;
     }
 
-    // 写入 OTA 分区
     if (esp_ota_write(update_handle, buf, received) != ESP_OK) {
-      ESP_LOGE(TAG, "Flash write failed");
-      esp_ota_end(update_handle);
+      ESP_LOGE(TAG, "Flash write failed, aborting OTA and restarting...");
+      esp_ota_abort(update_handle);
+      httpd_resp_send_500(req);
+      vTaskDelay(pdMS_TO_TICKS(500));
+      esp_restart();
       return ESP_FAIL;
     }
     remaining -= received;
   }
 
-  // 4. 结束写入并校验
+  // 5. 结束写入并校验
   if (esp_ota_end(update_handle) != ESP_OK) {
-    ESP_LOGE(TAG, "OTA end failed");
+    ESP_LOGE(TAG, "OTA end failed, restarting...");
     httpd_resp_send_500(req);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
     return ESP_FAIL;
   }
 
-  // 5. 设置启动分区 (下一次重启生效)
+  // 6. 设置启动分区 (下一次重启生效)
   if (esp_ota_set_boot_partition(update_partition) != ESP_OK) {
-    ESP_LOGE(TAG, "esp_ota_set_boot_partition failed");
+    ESP_LOGE(TAG, "esp_ota_set_boot_partition failed, restarting...");
     httpd_resp_send_500(req);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
     return ESP_FAIL;
   }
 
   httpd_resp_sendstr(req, "OTA Success");
-  // 6. 延迟一小会儿让 HTTP 响应发出去，然后重启
+  // 7. 延迟一小会儿让 HTTP 响应发出去，然后重启
   vTaskDelay(pdMS_TO_TICKS(1000));
   esp_restart();
 
@@ -141,32 +190,39 @@ static esp_err_t ota_update_handler(httpd_req_t *req) {
 }
 
 static esp_err_t stream_handler(httpd_req_t *req) {
-  // 单客户端限制：如果已有连接，拒绝新请求
+  if (CTX()->flags.ota_in_progress) {
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_sendstr(req, "OTA in progress");
+    return ESP_FAIL;
+  }
+
+  // 原子检查并占用单客户端推流锁
+  xSemaphoreTake(CTX()->mutex, portMAX_DELAY);
   if (CTX()->flags.is_web_connected) {
+    xSemaphoreGive(CTX()->mutex);
     httpd_resp_set_status(req, "503 Service Unavailable");
     httpd_resp_sendstr(req, "Stream already in use by another client");
     return ESP_FAIL;
   }
+  CTX()->flags.is_web_connected = true;
+  xSemaphoreGive(CTX()->mutex);
 
   esp_err_t res = ESP_OK;
   char part_buf[64];
-  CTX()->flags.is_web_connected = true;
 
   // 预分配 JPEG 拷贝缓冲区（PSRAM），用于快速归还 camera fb
   const size_t jpeg_buf_size = 64 * 1024; // 64KB，足够 240x240
   uint8_t *jpeg_buf = heap_caps_malloc(jpeg_buf_size, MALLOC_CAP_SPIRAM);
   if (!jpeg_buf) {
     ESP_LOGE(TAG, "Failed to allocate JPEG copy buffer");
-    CTX()->flags.is_web_connected = false;
     httpd_resp_send_500(req);
-    return ESP_FAIL;
+    res = ESP_FAIL;
+    goto cleanup;
   }
 
   res = httpd_resp_set_type(req, STREAM_CONTENT_TYPE);
   if (res != ESP_OK) {
-    heap_caps_free(jpeg_buf);
-    CTX()->flags.is_web_connected = false;
-    return res;
+    goto cleanup;
   }
   httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -175,7 +231,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
   int fps_count = 0;
   int64_t fps_last_time = esp_timer_get_time();
 
-  while (true) {
+  while (!CTX()->flags.ota_in_progress) {
     camera_fb_t *fb = NULL;
     // 等待 app_main 投喂
     if (xQueueReceive(CTX()->q_camera_frame, &fb, pdMS_TO_TICKS(100)) ==
@@ -224,9 +280,15 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       break;
   }
 
+cleanup:
   s_stream_fps = 0;
-  heap_caps_free(jpeg_buf);
+  if (jpeg_buf) {
+    heap_caps_free(jpeg_buf);
+  }
+  xSemaphoreTake(CTX()->mutex, portMAX_DELAY);
   CTX()->flags.is_web_connected = false;
+  drain_camera_queue();
+  xSemaphoreGive(CTX()->mutex);
   return res;
 }
 
@@ -245,7 +307,11 @@ static esp_err_t index_handler(httpd_req_t *req) {
 // === 舵机控制 API ===
 // POST /api/servo  body: {"x":90,"y":90,"eyelid":90}
 static esp_err_t servo_handler(httpd_req_t *req) {
-  // 追踪开启时禁止手动控制
+  // 闭眼或追踪开启时禁止手动控制
+  if (eyes_closed) {
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":false,\"reason\":\"eyes closed\"}");
+  }
   if (tracking_is_enabled()) {
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"ok\":false,\"reason\":\"tracking active\"}");
@@ -298,6 +364,16 @@ static esp_err_t servo_handler(httpd_req_t *req) {
 // === 舵机直接控制 API (无联动) ===
 // POST /api/servo_raw  body: {"s1":90,"s2":90,"s3":90}
 static esp_err_t servo_raw_handler(httpd_req_t *req) {
+  // 闭眼或追踪开启时禁止手动直控
+  if (eyes_closed) {
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":false,\"reason\":\"eyes closed\"}");
+  }
+  if (tracking_is_enabled()) {
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":false,\"reason\":\"tracking active\"}");
+  }
+
   char buf[128] = {0};
   int len = httpd_req_recv(req, buf, sizeof(buf) - 1);
   if (len <= 0) {
@@ -352,21 +428,62 @@ static esp_err_t detections_handler(httpd_req_t *req) {
 }
 
 // === 抓拍 API ===
-// GET /api/snapshot → 返回当前 JPEG 帧，触发浏览器下载
+// GET /api/snapshot → 从最新共享 JPEG 槽拷贝并下载（不与主循环并发抢占摄像头 fb）
 static esp_err_t snapshot_handler(httpd_req_t *req) {
-  camera_fb_t *fb = esp_camera_fb_get();
-  if (!fb) {
-    ESP_LOGE(TAG, "Snapshot: camera capture failed");
-    httpd_resp_send_500(req);
+  if (CTX()->flags.ota_in_progress) {
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_sendstr(req, "OTA in progress");
+    return ESP_FAIL;
+  }
+
+  uint8_t *snap_buf = NULL;
+  size_t snap_len = 0;
+
+  if (xSemaphoreTake(CTX()->ai.jpg_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    size_t len = CTX()->ai.jpg_len;
+    if (len > 0 && len <= AI_JPG_BUF_SIZE) {
+      snap_buf = heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
+      if (snap_buf) {
+        memcpy(snap_buf, CTX()->ai.jpg_buf, len);
+        snap_len = len;
+      }
+    }
+    xSemaphoreGive(CTX()->ai.jpg_mutex);
+  }
+
+  if (!snap_buf || snap_len == 0) {
+    if (snap_buf) {
+      heap_caps_free(snap_buf);
+    }
+    ESP_LOGW(TAG, "Snapshot: no frame available");
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_sendstr(req, "No frame available");
     return ESP_FAIL;
   }
 
   httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   httpd_resp_set_hdr(req, "Content-Disposition",
                      "attachment; filename=snapshot.jpg");
-  esp_err_t res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
-  esp_camera_fb_return(fb);
+  esp_err_t res =
+      httpd_resp_send(req, (const char *)snap_buf, (ssize_t)snap_len);
+  heap_caps_free(snap_buf);
   return res;
+}
+
+// === 系统状态 API ===
+// GET /api/status → 供 Web UI 页面加载时同步开关与舵机状态
+static esp_err_t status_handler(httpd_req_t *req) {
+  char resp[160];
+  snprintf(resp, sizeof(resp),
+           "{\"ai\":%s,\"tracking\":%s,\"closed\":%s,\"x\":%d,\"y\":%d,\"eyelid\":%d}",
+           CTX()->flags.ai_enabled ? "true" : "false",
+           tracking_is_enabled() ? "true" : "false",
+           eyes_closed ? "true" : "false",
+           (int)CTX()->servo.x, (int)CTX()->servo.y, (int)CTX()->servo.eyelid);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_sendstr(req, resp);
 }
 
 // === AI 开关 API ===
@@ -382,9 +499,10 @@ static esp_err_t ai_toggle_handler(httpd_req_t *req) {
   bool enabled = (strstr(buf, "true") != NULL);
   CTX()->flags.ai_enabled = enabled;
 
-  // 关闭 AI 时同时关闭追踪，并清空检测结果
+  // 关闭 AI 时同时关闭追踪（含闭眼前缓存的追踪状态），并清空检测结果
   if (!enabled) {
     tracking_set_enabled(false);
+    saved_tracking = false;
     CTX()->detections.count = 0;
   }
 
@@ -405,6 +523,10 @@ static esp_err_t tracking_toggle_handler(httpd_req_t *req) {
   }
 
   bool enabled = (strstr(buf, "true") != NULL);
+  if (eyes_closed && enabled) {
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"enabled\":false,\"reason\":\"eyes closed\"}");
+  }
   tracking_set_enabled(enabled);
 
   httpd_resp_set_type(req, "application/json");
@@ -414,10 +536,6 @@ static esp_err_t tracking_toggle_handler(httpd_req_t *req) {
 
 // === 闭眼控制 ===
 // POST /api/close_eyes  body: {"closed":true}
-static int16_t saved_s1, saved_s2, saved_s3;
-static bool saved_tracking;
-static bool eyes_closed = false;
-
 static esp_err_t close_eyes_handler(httpd_req_t *req) {
   char buf[64] = {0};
   int len = httpd_req_recv(req, buf, sizeof(buf) - 1);
@@ -443,16 +561,18 @@ static esp_err_t close_eyes_handler(httpd_req_t *req) {
   } else if (!closed && eyes_closed) {
     // 恢复状态（saved_s3 存的是逻辑眼皮百分比，需走 servo_set 联动换算）
     servo_set(saved_s1, saved_s2, saved_s3);
-    if (saved_tracking) tracking_set_enabled(true);
+    if (saved_tracking && CTX()->flags.ai_enabled) {
+      tracking_set_enabled(true);
+    }
     eyes_closed = false;
     ESP_LOGI(TAG, "Eyes opened (restored: s1=%d s2=%d s3=%d tracking=%d)",
-             saved_s1, saved_s2, saved_s3, saved_tracking);
+             saved_s1, saved_s2, saved_s3, tracking_is_enabled());
   }
 
   char resp[64];
   snprintf(resp, sizeof(resp), "{\"closed\":%s,\"tracking\":%s}",
            eyes_closed ? "true" : "false",
-           (!eyes_closed && saved_tracking) ? "true" : "false");
+           tracking_is_enabled() ? "true" : "false");
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_sendstr(req, resp);
 }
@@ -563,7 +683,7 @@ esp_err_t start_webserver(void) {
   config.server_port = 80;
   config.core_id = 0;
   config.stack_size = 8192;
-  config.max_uri_handlers = 14;
+  config.max_uri_handlers = 16;
   config.max_open_sockets = 5;
   config.lru_purge_enable = true;
 
@@ -631,6 +751,11 @@ esp_err_t start_webserver(void) {
                             .handler = logs_handler,
                             .user_ctx = NULL};
     httpd_register_uri_handler(server, &logs_uri);
+    httpd_uri_t status_uri = {.uri = "/api/status",
+                              .method = HTTP_GET,
+                              .handler = status_handler,
+                              .user_ctx = NULL};
+    httpd_register_uri_handler(server, &status_uri);
   } else {
     ESP_LOGE(TAG, "Error starting API server!");
     return ESP_FAIL;

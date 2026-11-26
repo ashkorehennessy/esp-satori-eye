@@ -20,6 +20,7 @@ void context_init(void) {
     g_app_ctx.flags.is_bench_running = false;
     g_app_ctx.flags.ai_enabled = true;
     g_app_ctx.flags.tracking_enabled = true;
+    g_app_ctx.flags.ota_in_progress = false;
 
     // 舵机初始位置：居中
     g_app_ctx.servo.x = 90;
