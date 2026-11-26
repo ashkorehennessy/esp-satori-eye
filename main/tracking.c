@@ -5,9 +5,12 @@
 #include "ai.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include <math.h>
 
 static const char *TAG = "Tracking";
+static SemaphoreHandle_t s_track_mux = NULL;
 
 // =============================================
 // 运行时可调参数（默认值，可通过 Web UI 修改）
@@ -87,6 +90,7 @@ static float last_cx, last_cy;
 
 // 边界追逐状态
 static volatile bool edge_chasing;
+static bool edge_chase_armed;               // 仅在真正检测到目标后才允许触发一次边界追逐
 static float edge_chase_cx, edge_chase_cy;  // 追逐目标坐标
 static int64_t edge_chase_start;            // 追逐开始时间
 
@@ -108,6 +112,10 @@ static void auto_blink_tick(void);
 #endif
 
 void tracking_init(void) {
+    if (!s_track_mux) {
+        s_track_mux = xSemaphoreCreateMutex();
+    }
+
     // 增量式 PID，输出范围为实际舵机行程
     pid_x = PID_Incremental_Init(s_kp, s_ki, s_kd, SERVO_X_MAX, SERVO_X_MIN, false, 0.5f);
     pid_y = PID_Incremental_Init(s_kp, s_ki, s_kd, SERVO_Y_MAX, SERVO_Y_MIN, false, 0.5f);
@@ -120,6 +128,7 @@ void tracking_init(void) {
     prev_angle_y = (float)SERVO_Y_MID;
 
     edge_chasing = false;
+    edge_chase_armed = false;
     has_prev_det = false;
     interp_step = INTERP_COUNT;
     in_deadzone = false;
@@ -195,6 +204,12 @@ static void pid_to_servo(float cx, float cy) {
 // === Core 0 每帧调用：眨眼 + 插值 + 边界追逐 ===
 void tracking_predict(void) {
     if (!CTX()->flags.tracking_enabled) return;
+    if (!s_track_mux || xSemaphoreTake(s_track_mux, pdMS_TO_TICKS(5)) != pdTRUE) return;
+
+    if (!CTX()->flags.tracking_enabled) {
+        xSemaphoreGive(s_track_mux);
+        return;
+    }
 
 #ifdef ENABLE_AUTO_BLINK
     auto_blink_tick();
@@ -218,21 +233,25 @@ void tracking_predict(void) {
             ex_cy = clampf(ex_cy, 0, (float)AI_H);
             pid_to_servo(ex_cx, ex_cy);
         }
+        xSemaphoreGive(s_track_mux);
         return;
     }
 
     // 边界追逐
-    if (!edge_chasing) return;
-    if (esp_timer_get_time() - edge_chase_start > EDGE_CHASE_US) {
-        edge_chasing = false;
-        ESP_LOGI(TAG, "Edge chase timeout");
-        return;
+    if (edge_chasing) {
+        if (esp_timer_get_time() - edge_chase_start > EDGE_CHASE_US) {
+            edge_chasing = false;
+            ESP_LOGI(TAG, "Edge chase timeout");
+        } else {
+            pid_to_servo(edge_chase_cx, edge_chase_cy);
+        }
     }
-    pid_to_servo(edge_chase_cx, edge_chase_cy);
+
+    xSemaphoreGive(s_track_mux);
 }
 
 #ifdef ENABLE_AUTO_BLINK
-// === 自动眨眼状态机（在 predict 后调用）===
+// === 自动眨眼状态机（调用方已持有 s_track_mux）===
 static void auto_blink_tick(void) {
     if (!CTX()->flags.tracking_enabled) return;
 
@@ -241,8 +260,8 @@ static void auto_blink_tick(void) {
     if (blink_active) {
         // 闭眼中，等待持续时间到
         if (now - blink_start >= BLINK_DURATION_US) {
-            // 睗眼：恢复 servo2/3
-            servo_set_raw(CTX()->servo.x, blink_saved_s2, blink_saved_s3);
+            // 睁眼：用逻辑接口按联动公式恢复 servo2/3
+            servo_set(CTX()->servo.x, blink_saved_s2, blink_saved_s3);
             blink_active = false;
             blink_last_time = now;
         }
@@ -262,6 +281,12 @@ static void auto_blink_tick(void) {
 // === Core 1 调用：AI 检测到目标后立即算 PID ===
 void tracking_correct(float cx, float cy, int x1, int y1, int x2, int y2) {
     if (!CTX()->flags.tracking_enabled) return;
+    if (!s_track_mux || xSemaphoreTake(s_track_mux, pdMS_TO_TICKS(20)) != pdTRUE) return;
+
+    if (!CTX()->flags.tracking_enabled) {
+        xSemaphoreGive(s_track_mux);
+        return;
+    }
 
     int64_t now = esp_timer_get_time();
 
@@ -276,7 +301,7 @@ void tracking_correct(float cx, float cy, int x1, int y1, int x2, int y2) {
     } else {
         vel_px_cx = 0;
         vel_px_cy = 0;
-        det_interval = 143000; // 默认约 7fps
+        det_interval = 110000; // 默认约 9fps
     }
 
     // 保存当前检测
@@ -289,8 +314,9 @@ void tracking_correct(float cx, float cy, int x1, int y1, int x2, int y2) {
     last_x1 = x1;  last_y1 = y1;
     last_x2 = x2;  last_y2 = y2;
 
-    // 检测到目标 → 取消边界追逐，重置插值计数
+    // 检测到目标 → 取消边界追逐，允许下次丢失时触发一次边界追逐，重置插值计数
     edge_chasing = false;
+    edge_chase_armed = true;
     interp_step = 0;
 
     // 根据检测框大小自动控制眼皮开合
@@ -306,11 +332,20 @@ void tracking_correct(float cx, float cy, int x1, int y1, int x2, int y2) {
     }
 
     pid_to_servo(cx, cy);
+    xSemaphoreGive(s_track_mux);
 }
 
 // === Core 1 调用：AI 未检测到目标 ===
 void tracking_target_lost(void) {
     if (!CTX()->flags.tracking_enabled) return;
+    if (!s_track_mux || xSemaphoreTake(s_track_mux, pdMS_TO_TICKS(20)) != pdTRUE) return;
+
+    // 仅在刚丢失目标时触发一次（避免开机未检出误触发或重复刷新超时时间）
+    if (!edge_chase_armed) {
+        xSemaphoreGive(s_track_mux);
+        return;
+    }
+    edge_chase_armed = false;
 
     // 判断最后一次检测框是否靠近画面边界
     bool near_left   = (last_x1 < EDGE_THRESHOLD);
@@ -329,9 +364,11 @@ void tracking_target_lost(void) {
                  edge_chase_cx, edge_chase_cy);
     }
     // 不靠近边界 → 正常丢失，保持当前位置
+    xSemaphoreGive(s_track_mux);
 }
 
 void tracking_set_enabled(bool enabled) {
+    if (s_track_mux) xSemaphoreTake(s_track_mux, portMAX_DELAY);
     CTX()->flags.tracking_enabled = enabled;
     if (enabled) {
         // 同步 PID 累加器到当前舵机位置
@@ -351,6 +388,7 @@ void tracking_set_enabled(bool enabled) {
         prev_angle_y = pid_y.out;
 
         edge_chasing = false;
+        edge_chase_armed = false;
         has_prev_det = false;
         interp_step = INTERP_COUNT;
 
@@ -358,7 +396,11 @@ void tracking_set_enabled(bool enabled) {
         blink_last_time = esp_timer_get_time();
         blink_active = false;
 #endif
+    } else {
+        edge_chasing = false;
+        edge_chase_armed = false;
     }
+    if (s_track_mux) xSemaphoreGive(s_track_mux);
     ESP_LOGI(TAG, "Tracking %s", enabled ? "ON" : "OFF");
 }
 
@@ -368,14 +410,17 @@ bool tracking_is_enabled(void) {
 
 tracking_params_t tracking_get_params(void) {
     tracking_params_t p;
+    if (s_track_mux) xSemaphoreTake(s_track_mux, portMAX_DELAY);
     p.kp = s_kp;
     p.ki = s_ki;
     p.kd = s_kd;
     p.max_increment = s_max_increment;
+    if (s_track_mux) xSemaphoreGive(s_track_mux);
     return p;
 }
 
 void tracking_set_params(const tracking_params_t *params) {
+    if (s_track_mux) xSemaphoreTake(s_track_mux, portMAX_DELAY);
     s_kp = params->kp;
     s_ki = params->ki;
     s_kd = params->kd;
@@ -388,6 +433,7 @@ void tracking_set_params(const tracking_params_t *params) {
     pid_y.Kp = s_kp;
     pid_y.Ki = s_ki;
     pid_y.Kd = s_kd;
+    if (s_track_mux) xSemaphoreGive(s_track_mux);
 
     ESP_LOGI(TAG, "Params updated — Kp=%.3f Ki=%.3f Kd=%.3f MaxInc=%.1f",
              s_kp, s_ki, s_kd, s_max_increment);

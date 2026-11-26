@@ -8,6 +8,7 @@ public:
     static inline constexpr float default_score_thr = 0.6;
     static inline constexpr float default_nms_thr = 0.7;
     ESPDet(const char *model_name, float score_thr, float nms_thr);
+    std::list<dl::detect::result_t> &run(const dl::image::img_t &img) override;
 };
 } // namespace cat_detect
 

@@ -13,10 +13,13 @@ typedef struct {
     volatile bool tracking_enabled; // 自动追踪开关（Web UI 可控）
 } sys_flags_t;
 
+#define AI_JPG_BUF_SIZE (64 * 1024)
+
 typedef struct {
-    uint8_t *buf_a;    // Ping Buffer
-    uint8_t *buf_b;    // Pong Buffer
-    int buf_selector;  // 当前正在写入哪个 Buffer
+    uint8_t *jpg_buf;              // 最新一帧 JPEG 共享槽（Core 0 写，Core 1 拷走解码）
+    size_t jpg_len;                // 当前 JPEG 字节数
+    SemaphoreHandle_t jpg_mutex;   // 保护 jpg_buf / jpg_len
+    SemaphoreHandle_t sem_frame;   // 有新帧到达信号量（二值，始终只通知最新帧）
 } ai_runtime_t;
 
 // 舵机目标位置（Web UI → ESP32）
@@ -53,8 +56,6 @@ typedef struct {
     TaskHandle_t task_bench_c1;   // 跑分任务句柄1
 
     QueueHandle_t q_camera_frame;
-    QueueHandle_t q_ai_inference;  // 通信队列：Core 0 告诉 Core 1 哪个 Buffer 准备好了
-
 
     SemaphoreHandle_t mutex;
 } context_t;

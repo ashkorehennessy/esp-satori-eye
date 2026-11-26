@@ -1240,13 +1240,34 @@
 
         // 推流在独立的 httpd 实例上，端口 81
         var streamUrl = 'http://' + location.hostname + ':81/stream';
-        document.getElementById('stream').src = streamUrl;
+        var streamRetryTimer = null;
+
+        function startStream() {
+            clearTimeout(streamRetryTimer);
+            var img = document.getElementById('stream');
+            img.src = streamUrl + '?t=' + Date.now();
+        }
+
+        function stopStream() {
+            clearTimeout(streamRetryTimer);
+            document.getElementById('stream').src = '';
+        }
+
+        document.getElementById('stream').addEventListener('error', function () {
+            if (document.getElementById('streamToggle').checked) {
+                clearTimeout(streamRetryTimer);
+                streamRetryTimer = setTimeout(startStream, 1000);
+            }
+        });
+
+        window.addEventListener('beforeunload', stopStream);
+        startStream();
 
         function toggleStream(checkbox) {
             if (checkbox.checked) {
-                document.getElementById('stream').src = streamUrl;
+                startStream();
             } else {
-                document.getElementById('stream').src = '';
+                stopStream();
             }
         }
 

@@ -33,16 +33,19 @@ static volatile float s_stream_fps = 0;
 #define LOG_BUF_SIZE 4096
 static char s_log_buf[LOG_BUF_SIZE];
 static volatile uint32_t s_log_write_pos = 0; // 累计写入字节数（单调递增）
+static portMUX_TYPE s_log_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static int log_vprintf_hook(const char *fmt, va_list args) {
   char tmp[256];
   int len = vsnprintf(tmp, sizeof(tmp), fmt, args);
   if (len > 0) {
     int actual = (len < (int)sizeof(tmp)) ? len : (int)sizeof(tmp) - 1;
+    portENTER_CRITICAL(&s_log_mux);
     for (int i = 0; i < actual; i++) {
       s_log_buf[s_log_write_pos % LOG_BUF_SIZE] = tmp[i];
       s_log_write_pos++;
     }
+    portEXIT_CRITICAL(&s_log_mux);
     // 同时输出到 UART，串口监视器仍然可用
     fwrite(tmp, 1, actual, stdout);
   }
@@ -165,6 +168,8 @@ static esp_err_t stream_handler(httpd_req_t *req) {
     CTX()->flags.is_web_connected = false;
     return res;
   }
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
   int64_t last_frame_time = 0;
   int fps_count = 0;
@@ -436,8 +441,8 @@ static esp_err_t close_eyes_handler(httpd_req_t *req) {
     ESP_LOGI(TAG, "Eyes closed (saved: s1=%d s2=%d s3=%d tracking=%d)",
              saved_s1, saved_s2, saved_s3, saved_tracking);
   } else if (!closed && eyes_closed) {
-    // 恢复状态
-    servo_set_raw(saved_s1, saved_s2, saved_s3);
+    // 恢复状态（saved_s3 存的是逻辑眼皮百分比，需走 servo_set 联动换算）
+    servo_set(saved_s1, saved_s2, saved_s3);
     if (saved_tracking) tracking_set_enabled(true);
     eyes_closed = false;
     ESP_LOGI(TAG, "Eyes opened (restored: s1=%d s2=%d s3=%d tracking=%d)",
@@ -559,6 +564,8 @@ esp_err_t start_webserver(void) {
   config.core_id = 0;
   config.stack_size = 8192;
   config.max_uri_handlers = 14;
+  config.max_open_sockets = 5;
+  config.lru_purge_enable = true;
 
   httpd_handle_t server = NULL;
 
@@ -638,6 +645,10 @@ esp_err_t start_webserver(void) {
   stream_config.core_id = 0;
   stream_config.stack_size = 8192;
   stream_config.max_uri_handlers = 2;
+  stream_config.max_open_sockets = 2;
+  stream_config.lru_purge_enable = true;
+  stream_config.send_wait_timeout = 2;
+  stream_config.recv_wait_timeout = 2;
 
   httpd_handle_t stream_server = NULL;
 

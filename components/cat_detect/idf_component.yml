@@ -1,6 +1,6 @@
 dependencies:
   espressif/esp-dl:
-    version: ~3.2.0
+    version: ^3.3.0
 description: cat detect model.
 license: MIT
 repository: git://github.com/espressif/esp-dl.git

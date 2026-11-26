@@ -1,5 +1,6 @@
 #include "camera.h"
 #include <esp_log.h>
+#include "driver/gpio.h"
 #include "esp_camera.h"
 #define TAG "Camera"
 
@@ -27,7 +28,7 @@ static camera_config_t camera_config = {
     .pixel_format = PIXFORMAT_JPEG,
     .frame_size = FRAMESIZE_240X240,
     .fb_location = CAMERA_FB_IN_PSRAM,
-    .jpeg_quality = 8,
+    .jpeg_quality = 12,
     .fb_count = 2,
     .grab_mode = CAMERA_GRAB_LATEST
 };

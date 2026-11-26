@@ -5,7 +5,9 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_camera.h"
+#include <string.h>
 #include "context.h"
 #include "camera.h"
 #include "wifi.h"
@@ -28,23 +30,31 @@ void app_main(void)
         ESP_LOGE(TAG, "System Halted");
         return;
     }
+    ai_preload_model();
     wifi_init_softap();
     start_webserver();
     servo_init();
     tracking_init();
     start_ai();
+#ifdef ENABLE_CPU_BENCHMARK
     start_benchmark();
+#endif
+    ESP_LOGI(TAG, "Internal RAM free after all init: total=%u B, largest=%u B",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     ESP_LOGI(TAG, "System Ready! Connect to WiFi 'Satori-Eye' and visit http://192.168.4.1");
     while (1) {
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) { vTaskDelay(1); continue; }
 
-        // AI 分支：将 JPEG 解码到 Ping-Pong Buffer，送入 AI 推理队列
-        if (CTX()->flags.ai_enabled && uxQueueSpacesAvailable(CTX()->q_ai_inference) > 0) {
-            uint8_t *target_buf = CTX()->ai.buf_selector == 0 ? CTX()->ai.buf_a : CTX()->ai.buf_b;
-            ai_decode_jpeg_wrapper(fb->buf, fb->len, target_buf);
-            xQueueSend(CTX()->q_ai_inference, &target_buf, 0);
-            CTX()->ai.buf_selector = 1 - CTX()->ai.buf_selector;  // 切换 Ping-Pong
+        // AI 分支：将最新一帧 JPEG 写入共享槽并通知 Core 1（零阻塞、零陈旧队列积压）
+        if (CTX()->flags.ai_enabled && fb->len > 0 && fb->len <= AI_JPG_BUF_SIZE) {
+            if (xSemaphoreTake(CTX()->ai.jpg_mutex, 0) == pdTRUE) {
+                memcpy(CTX()->ai.jpg_buf, fb->buf, fb->len);
+                CTX()->ai.jpg_len = fb->len;
+                xSemaphoreGive(CTX()->ai.jpg_mutex);
+                xSemaphoreGive(CTX()->ai.sem_frame);
+            }
         }
 
         // Web 分支
